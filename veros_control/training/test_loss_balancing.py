@@ -36,6 +36,7 @@ def extract(filename, names):
     assert len(nodes) == len(names)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), filename, 'exec'), NS)
 
+extract('temporal_loss.py', {'validate_temporal_loss', 'sample_weight', 'truncate_carry', 'check_temporal_checkpoint'})
 extract('ad_benchmark.py', {'reduce_sampled_losses', 'make_steps_list'})
 extract('ad_benchmark_root.py', {
     'parse_args', '_reduce_sampled_loss_terms', 'NNParamsTrainChunkedVJP',
@@ -107,6 +108,64 @@ class LossBalanceTests(unittest.TestCase):
                 old_value, old_grad = ad.g(state, params, **kw)
                 np.testing.assert_allclose(old_value, raw)
                 np.testing.assert_allclose(old_grad, raw_grad)
+
+    def test_temporal_weights_and_truncated_gradients(self):
+        # Analytic x[n]=n*p. Detachment only changes dx/dp, never x or its loss.
+        samples = np.array([3., 6., 9.])
+        for freeze in (False, True):
+            for chunks in ((9,), (3, 3), (1, 3, 3)):
+                for weighting in ('uniform', 'linear'):
+                    weights = np.ones(3) if weighting == 'uniform' else np.array([.5, 1., 1.5])
+                    for interval in (0, 2, 3, 9):
+                        ad = NS['NNParamsTrainChunkedVJP'](
+                            None, None, None, lambda st: jnp.sum(st.x**2),
+                            freeze_vars=freeze, loss_reduction='mean',
+                            loss_terms_function=lambda st: jnp.array([jnp.sum(st.x**2)]),
+                            loss_term_count=1, temporal_loss_weighting=weighting,
+                            truncate_bptt_steps=interval)
+                        ad.step_function = lambda st, p, epsilon: State(st.x + p)
+                        kw = dict(prognostic_keys=['x'], chunk_sizes=chunks, sample_steps=3, return_aux=True)
+                        loss, grad, terms = ad.g(State(jnp.zeros(1)), jnp.ones(1), **kw)
+                        distance = samples if not interval else (samples-1) % interval + 1
+                        np.testing.assert_allclose(loss, np.mean(weights*samples**2))
+                        np.testing.assert_allclose(terms, [loss])
+                        np.testing.assert_allclose(grad, [np.mean(weights*2*samples*distance)])
+                        forward, _ = ad.g(State(jnp.zeros(1)), jnp.ones(1), forward_only=True, **kw)
+                        np.testing.assert_allclose(forward, loss)
+                        ad.loss_term_denominators = jnp.array([2.])
+                        balanced, balanced_grad, _ = ad.g(State(jnp.zeros(1)), jnp.ones(1), **kw)
+                        np.testing.assert_allclose(balanced, loss/2)
+                        np.testing.assert_allclose(balanced_grad, grad/2)
+                        ad.loss_term_denominators = None
+                        ad.loss_terms_function = None
+                        scalar, scalar_grad = ad.g(State(jnp.zeros(1)), jnp.ones(1),
+                            **dict(kw, return_aux=False))
+                        np.testing.assert_allclose(scalar, loss)
+                        np.testing.assert_allclose(scalar_grad, grad)
+
+    def test_single_segment_equivalence_and_cli(self):
+        with patch.object(sys, 'argv', ['benchmark', '--run-mode', 'train',
+                '--temporal-loss-weighting', 'linear', '--truncate-bptt-steps', '27']):
+            args = NS['parse_args']()
+        self.assertEqual(args.truncate_bptt_steps, 27)
+        self.assertEqual(args.temporal_loss_weighting, 'linear')
+        results=[]
+        for weighting, interval in [('uniform',0),('linear',27)]:
+            ad=NS['NNParamsTrainChunkedVJP'](None,None,None,lambda st:jnp.sum(st.x**2),
+                loss_reduction='mean',temporal_loss_weighting=weighting,truncate_bptt_steps=interval)
+            ad.step_function=lambda st,p,epsilon:State(st.x+p)
+            results.append(ad.g(State(jnp.zeros(1)),jnp.ones(1),['x'],(3,3,3),sample_steps=27))
+        for old,new in zip(*results):np.testing.assert_allclose(old,new)
+
+    def test_temporal_validation_and_checkpoint_compatibility(self):
+        for weighting, interval in [('bad', 0), ('linear', -1), ('uniform', 1.5)]:
+            with self.assertRaises(ValueError):
+                NS['validate_temporal_loss'](weighting, interval, 9, 3)
+        NS['check_temporal_checkpoint']({}, SimpleNamespace())
+        for key, value in [('temporal_loss_weighting', 'linear'), ('truncate_bptt_steps', 27)]:
+            with self.assertRaises(ValueError):
+                NS['check_temporal_checkpoint']({}, SimpleNamespace(**{key:value}))
+            NS['check_temporal_checkpoint']({key:value}, SimpleNamespace(**{key:value}))
 
     def test_invalid_and_zero_baseline(self):
         self.assertEqual(NS['_initial_loss_denominators']([0.], ['temp']), {'temp': 1e-12})

@@ -31,13 +31,30 @@ class CachedDatedRollouts:
                 state.variables.date_year_offset=jnp.asarray(float(start.year-1993))
             sim.state=state
             initial=load_glorys_snapshot(sim,first,('temp','salt'));target=load_glorys_snapshot(sim,last,('temp','salt'))
+            interval = model_timestamp(end)-model_timestamp(start)
+            duration = self.a.steps * state.settings.dt_tracer
+            if duration > interval:
+                if self.cfg.sample_steps != self.a.steps:
+                    raise ValueError('Cross-month targets currently require endpoint-only sampling')
+                # The final target must bracket the endpoint, never extrapolate past a month.
+                from datetime import datetime
+                following = datetime(end.year + (end.month == 12), end.month % 12 + 1, 1)
+                next_file = Path(first).parent / f'GLORYS12_1deg_{following:%Y%m}_processed.nc'
+                next_date = snapshot_date(next_file)
+                next_interval = model_timestamp(next_date)-model_timestamp(end)
+                alpha = (duration-interval)/next_interval
+                if not 0 <= alpha <= 1:
+                    raise ValueError('Endpoint exceeds the supported two-month reference span')
+                next_target = load_glorys_snapshot(sim,next_file,('temp','salt'))
+                target = {key: (1-alpha)*target[key]+alpha*next_target[key] for key in target}
+                interval = duration
             loaded,index=load_window(Path(first).parent,start,self.a.steps,state.settings.dt_tracer)
             length=int(np.ceil(self.a.steps*state.settings.dt_tracer/10800))+3
             buffers=tuple(jnp.pad(jnp.asarray(z),((0,0),(0,0),(0,length-z.shape[-1])),mode='edge') for z in loaded)
             if self.terms is None:
                 _,_,self.terms,_=make_basin_loss(state.variables,target,('temp','salt'),1,pattern_lambda=1.,initial_target=initial,target_alpha=lambda s:s.variables.time/(30*86400.),depth_loss=self.cfg.depth_loss,spatial_filter=self.cfg.spatial_loss_filter,lead_hours=lambda s:s.variables.time/3600.)
             variables={key:getattr(state.variables,key) for key in self.m.get_all_active_keys(state)}
-            args=(variables,buffers,jnp.asarray(index,dtype=jnp.int64),initial,target,jnp.asarray(model_timestamp(end)-model_timestamp(start)),self.a.loss_term_denominators)
+            args=(variables,buffers,jnp.asarray(index,dtype=jnp.int64),initial,target,jnp.asarray(interval),self.a.loss_term_denominators)
             yield args
         finally:
             sim.state=old
@@ -61,11 +78,14 @@ class CachedDatedRollouts:
                         raw=make_rollout_validator(sim,self.a.single.model_batched_unscaled,self.a.single.stats,cfg.epsilon,
                             m.make_chunk_sizes(self.a.steps,base=cfg.chunk_base),m.nn_epsilon_step,m._temporary_solver_cache,
                             max_cfl=self.a.max_cfl,score_terms=terms if cfg.monthly_fused_validation else None,
-                            sample_steps=cfg.sample_steps,score_denominators=den,raw_rollout=True)
+                            sample_steps=cfg.sample_steps,score_denominators=den,raw_rollout=True,
+                            temporal_loss_weighting=getattr(cfg,"temporal_loss_weighting","uniform"))
                         return raw(params)
                     finally:sim.state=old
                 ad=m.NNParamsTrainChunkedVJP(sim,self.a.single.model_batched_unscaled,self.a.single.stats,lambda s:jnp.mean(terms(s)),
-                    freeze_vars=cfg.freeze_vars,loss_reduction=cfg.loss_reduction,loss_terms_function=terms,loss_term_count=2)
+                    freeze_vars=cfg.freeze_vars,loss_reduction=cfg.loss_reduction,loss_terms_function=terms,loss_term_count=2,
+                    temporal_loss_weighting=getattr(cfg,"temporal_loss_weighting","uniform"),
+                    truncate_bptt_steps=getattr(cfg,"truncate_bptt_steps",0))
                 ad.loss_term_denominators=den
                 return ad.g(state,params,**options)
         self.functions[mode]=m.jax.jit(body)

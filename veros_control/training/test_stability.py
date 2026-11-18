@@ -101,6 +101,24 @@ class StabilityTests(unittest.TestCase):
         self.assertTrue(ok)
         np.testing.assert_allclose(report['loss_terms'],[2.,4.])
         self.assertAlmostEqual(report['loss'],1.5)
+        weighted=s.make_rollout_validator(sim,None,None,1e-6,(1,3),step,nullcontext,
+            score_terms=lambda st:jnp.asarray([st.variables.itt*1., st.variables.itt*2.]),
+            sample_steps=1,score_denominators=jnp.asarray([2.,2.]),temporal_loss_weighting='linear')
+        ok,report=weighted(jnp.array(0.))
+        self.assertTrue(ok)
+        np.testing.assert_allclose(report['loss_terms'],[7./3,14./3])
+        self.assertAlmostEqual(report['loss'],1.75)
+        endpoint=s.make_rollout_validator(sim,None,None,1e-6,(1,3),step,nullcontext,
+            score_terms=lambda st:jnp.asarray([st.variables.itt*1., st.variables.itt*2.]),
+            sample_steps=3,score_denominators=jnp.asarray([2.,2.]))
+        ok,report=endpoint(jnp.array(0.))
+        self.assertTrue(ok)
+        np.testing.assert_allclose(report['loss_terms'],[3.,6.])
+        self.assertAlmostEqual(report['loss'],2.25)
+        ok,report=endpoint(jnp.array(1.))
+        self.assertFalse(ok)  # Endpoint scoring must still catch an unstable prefix.
+
+
 
     def test_loss_backtracking_transaction_and_recovery(self):
         import optax

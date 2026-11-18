@@ -2,6 +2,7 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+from veros_control.training.temporal_loss import sample_weight, validate_temporal_loss
 
 
 def bound_corrections(raw, epsilon, max_change_per_hour):
@@ -93,12 +94,15 @@ def recover_learning_rate(backoff, retries, clean_updates):
 
 def make_rollout_validator(simulation, params_model, stats, epsilon, chunk_sizes,
                            step_function, cache_scope, max_cfl=1.0, min_salinity=0.0,
-                           score_terms=None, sample_steps=1, score_denominators=None, raw_rollout=False):
+                           score_terms=None, sample_steps=1, score_denominators=None,
+                           temporal_loss_weighting="uniform", raw_rollout=False):
     """Check every step of a forward rollout, retaining nested scan structure.
 
     This is a feasibility check, not a line search requiring loss reduction.
     CFL follows Veros CFLMonitor; it is not a proof of full-scheme stability.
     """
+    if score_terms is not None:
+        validate_temporal_loss(temporal_loss_weighting, 0, int(np.prod(chunk_sizes)), sample_steps)
     state0 = simulation.state.copy()
     vs0 = state0.variables
     interior = jnp.zeros_like(vs0.maskT, dtype=bool).at[2:-2, 2:-2, :].set(True)
@@ -134,7 +138,11 @@ def make_rollout_validator(simulation, params_model, stats, epsilon, chunk_sizes
                                      jnp.maximum(previous[2], now[2])))
             if score_terms is not None:
                 sampled = ((state.variables.itt - state0.variables.itt) % sample_steps) == 0
-                total = total + jax.lax.cond(sampled, score_terms, lambda s: jnp.zeros(2), state)
+                value = jax.lax.cond(sampled, score_terms, lambda s: jnp.zeros(2), state)
+                if temporal_loss_weighting != "uniform":
+                    value = value * sample_weight(state.variables.itt - state0.variables.itt,
+                        int(np.prod(chunk_sizes)), sample_steps, temporal_loss_weighting)
+                total = total + value
             return (state, accumulated, total), None
         current = step
         for size in reversed(chunk_sizes[1:]):

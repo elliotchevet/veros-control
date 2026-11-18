@@ -142,7 +142,9 @@ class MonthlyRollouts:
             loss, names, terms = self.m.make_root_loss_functions(cfg, sim, target, initial)
             ad = self.m.NNParamsTrainChunkedVJP(sim, self.single.model_batched_unscaled,
                 self.single.stats, loss, freeze_vars=cfg.freeze_vars,
-                loss_reduction=cfg.loss_reduction, loss_terms_function=terms, loss_term_count=len(names))
+                loss_reduction=cfg.loss_reduction, loss_terms_function=terms, loss_term_count=len(names),
+                temporal_loss_weighting=getattr(cfg, "temporal_loss_weighting", "uniform"),
+                truncate_bptt_steps=getattr(cfg, "truncate_bptt_steps", 0))
             ad.loss_term_denominators = self.loss_term_denominators
             yield ad
         finally:
@@ -200,6 +202,7 @@ class MonthlyRollouts:
         denominators = dict(zip(('temp', 'salt'), map(float, terms.mean(axis=0))))
         calibration = dict(horizon=self.steps, months=list(months), no_nn=True,
             term_units='original filtered surface loss terms before outer normalization',
+            temporal_loss_weighting=getattr(self.cfg, "temporal_loss_weighting", "uniform"),
             denominators=denominators, sample_steps=self.cfg.sample_steps,
             spatial_loss_filter=getattr(self.cfg, 'spatial_loss_filter', None),
             per_month={str(month): dict(zip(('temp', 'salt'), map(float, row))) for month, row in zip(months, terms)},
@@ -248,6 +251,7 @@ class MonthlyRollouts:
                     ad.stats, self.cfg.epsilon, self.m.make_chunk_sizes(self.steps, base=self.cfg.chunk_base),
                     self.m.nn_epsilon_step, self.m._temporary_solver_cache, max_cfl=self.max_cfl,
                     score_terms=ad.loss_terms_function if getattr(self.cfg, 'monthly_fused_validation', False) else None,
-                    sample_steps=self.cfg.sample_steps, score_denominators=self.loss_term_denominators)
+                    sample_steps=self.cfg.sample_steps, score_denominators=self.loss_term_denominators,
+                    temporal_loss_weighting=getattr(self.cfg, "temporal_loss_weighting", "uniform"))
                 valid, report = validate(params)
                 return valid, report

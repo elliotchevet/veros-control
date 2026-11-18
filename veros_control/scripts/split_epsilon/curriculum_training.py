@@ -52,6 +52,7 @@ parser.add_argument('--validate-candidates', action='store_true')
 parser.add_argument('--candidate-max-retries', type=int, default=8)
 parser.add_argument('--max-rollout-cfl', type=float, default=1.0)
 parser.add_argument('--correction-depth-taper', type=int, nargs=2, default=None, metavar=('FULL_LEVELS', 'TRANSITION_LEVELS'))
+parser.add_argument('--endpoint-loss', action='store_true', help='Score only the rollout endpoint; retain inherited normalization')
 scales, remaining = parser.parse_known_args()
 if scales.reject_worsening_updates and not scales.loss_halving_continue:
     raise ValueError('--reject-worsening-updates requires --loss-halving-continue')
@@ -206,6 +207,11 @@ original_parse = m.parse_args
 
 def parse_args():
     cfg = original_parse()
+    cfg.endpoint_loss = scales.endpoint_loss
+    if scales.endpoint_loss and cfg.sample_steps != cfg.train_n_steps:
+        raise ValueError('Endpoint loss requires sample_steps equal to horizon')
+    if scales.resume_stage and bool(stage_source.get('endpoint_loss', False)) != scales.endpoint_loss:
+        raise ValueError('Resume must preserve endpoint-loss mode')
     if scales.resume_stage and (cfg.train_overwrite or cfg.nn_checkpoint is None or Path(cfg.nn_checkpoint).resolve() != Path(scales.curriculum_source).resolve()):
         raise ValueError('Resume requires the same NN checkpoint and forbids overwrite')
     if stage_source and stage_source.get('error_regions_sha256'):
@@ -262,7 +268,7 @@ def parse_args():
     if bool(cfg.spatial_loss_filter) != scales.filtered_loss:
         raise ValueError('--filtered-loss must match calibrated depth statistics')
     if scales.filtered_loss:
-        if not cfg.glorys_sampled_interpolation or cfg.sample_steps != depth_loss['sample_steps']:
+        if not cfg.glorys_sampled_interpolation or (cfg.sample_steps != depth_loss['sample_steps'] and not (scales.endpoint_loss and scales.reuse_source_normalization and cfg.sample_steps == cfg.train_n_steps)):
             raise ValueError('Filtered calibration requires matching sampled interpolation')
         print(f'Filtered loss enabled: {cfg.spatial_loss_filter}', flush=True)
     cfg.loss_halving_continue = scales.loss_halving_continue
@@ -308,8 +314,13 @@ def stage_init(cfg, checkpoint_path, params, optimizer):
         else:
             print(f"Depth normalization enabled; band boundaries (m): {depth_loss.get('band_boundaries_m')}; outer scalar denominators are unity", flush=True)
     if stage_source is not None:
+        from veros_control.training.temporal_loss import check_temporal_checkpoint
+        check_temporal_checkpoint(stage_source, cfg)
+        if scales.resume_stage or not scales.endpoint_loss:
+            if stage_source.get('sample_steps') != cfg.sample_steps:
+                raise ValueError('Checkpoint sample interval differs')
         for key, expected in dict(residual_blocks=cfg.residual_blocks, hidden_dim_nn=cfg.hidden_dim,
-                depth_nn=cfg.depth, sample_steps=cfg.sample_steps, basin_levels=cfg.basin_levels,
+                depth_nn=cfg.depth, basin_levels=cfg.basin_levels,
                 basin_pattern_lambda=cfg.basin_pattern_lambda,
                 glorys_sampled_interpolation=cfg.glorys_sampled_interpolation,
                 tracer_epsilon=scales.tracer_epsilon, momentum_epsilon=scales.momentum_epsilon,
@@ -364,6 +375,7 @@ previous_payload = m._train_checkpoint_payload
 
 def stage_payload(*args, **kwargs):
     result = previous_payload(*args, **kwargs)
+    result['endpoint_loss'] = scales.endpoint_loss
     restoring_metadata = os.environ.get('SURFACE_RESTORING_METADATA')
     if restoring_metadata:
         import json

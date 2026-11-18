@@ -223,6 +223,10 @@ def parse_args():
         default="sum",
         help="How to reduce sampled losses over the rollout. Default: sum.",
     )
+    parser.add_argument("--temporal-loss-weighting", choices=("uniform", "linear"), default="uniform",
+                        help="Sample weights: uniform or proportional to elapsed rollout steps (mean-one weights).")
+    parser.add_argument("--truncate-bptt-steps", type=int, default=0,
+                        help="Detach state every N steps after scoring; 0 keeps full backpropagation.")
     parser.add_argument(
         "--keys-loss",
         nargs="+",
@@ -402,6 +406,10 @@ def parse_args():
     parser.add_argument('--glorys-sampled-interpolation', action='store_true', help='For basin loss, interpolate GLORYS at each sampled model time instead of the fixed endpoint')
     parser.add_argument('--train-keep-best', action='store_true', help='Evaluate and atomically save latest and best parameters with matching optimizer state after every update')
     args = parser.parse_args()
+    if args.truncate_bptt_steps < 0:
+        parser.error('--truncate-bptt-steps must be nonnegative')
+    if args.run_mode != 'train' and (args.truncate_bptt_steps or args.temporal_loss_weighting != 'uniform'):
+        parser.error('Temporal weighting and gradient truncation require --run-mode train')
     args.keys_loss = tuple(args.keys_loss)
     return args
 
@@ -467,6 +475,16 @@ def _glorys_interpolation_alpha(args, steps_list):
         n_steps = int(steps_list[0])
     else:
         raise ValueError("--glorys-linear-interpolation requires one rollout length")
+    # Cached endpoint rollouts load the bracketing month dynamically in inputs().
+    dated_endpoint = (getattr(args, 'endpoint_loss', False)
+                      and getattr(args, 'monthly_initial_states', None)
+                      and args.monthly_initial_states.get('training_years')
+                      and getattr(args, 'monthly_parallel_workers', 0) > 0
+                      and os.environ.get('MONTHLY_COMPILE_CACHE') == '1'
+                      and args.glorys_sampled_interpolation
+                      and args.sample_steps == n_steps)
+    if dated_endpoint and 720 < n_steps <= 1440:
+        return n_steps / 720.
     if not 0 <= n_steps <= 720:
         raise ValueError("GLORYS linear interpolation requires 0 <= n_steps <= 720")
     return n_steps / 720.0
@@ -954,6 +972,8 @@ def _train_checkpoint_payload(
         "glorys_interpolation_alpha": args.glorys_interpolation_alpha,
         "loss_mode": args.loss_mode,
         "loss_reduction": args.loss_reduction,
+        "temporal_loss_weighting": getattr(args, "temporal_loss_weighting", "uniform"),
+        "truncate_bptt_steps": getattr(args, "truncate_bptt_steps", 0),
         "keys_loss": list(args.keys_loss),
         "basin_pattern_lambda": getattr(args, "basin_pattern_lambda", 0.),
         "basin_mean_loss": getattr(args, "basin_mean_loss", False),
@@ -999,6 +1019,7 @@ def _load_or_init_train_state(args, checkpoint_path, params, optimizer):
         checkpoint = load_checkpoint(checkpoint_path)
 
     if checkpoint is not None and "params" in checkpoint:
+        check_temporal_checkpoint(checkpoint, args)
         if checkpoint.get('glorys_sampled_interpolation', False) != getattr(args, 'glorys_sampled_interpolation', False):
             raise ValueError('Checkpoint GLORYS sampled interpolation differs; use a fresh objective')
         if checkpoint.get("basin_pattern_lambda", 0.) != getattr(args, "basin_pattern_lambda", 0.):
@@ -1044,6 +1065,11 @@ def _load_or_init_train_state(args, checkpoint_path, params, optimizer):
     return params, optimizer.init(params), [], 0
 
 
+from veros_control.training.temporal_loss import (
+    validate_temporal_loss, sample_weight, truncate_carry, check_temporal_checkpoint,
+)
+
+
 class NNParamsTrainChunkedVJP:
     def __init__(
         self,
@@ -1055,6 +1081,8 @@ class NNParamsTrainChunkedVJP:
         loss_reduction="sum",
         loss_terms_function=None,
         loss_term_count=0,
+        temporal_loss_weighting="uniform",
+        truncate_bptt_steps=0,
     ):
         self.simulation = simulation
         self.model_batched_unscaled = model_batched_unscaled
@@ -1064,6 +1092,8 @@ class NNParamsTrainChunkedVJP:
         self.loss_reduction = loss_reduction
         self.loss_terms_function = loss_terms_function
         self.loss_term_count = loss_term_count
+        self.temporal_loss_weighting = temporal_loss_weighting
+        self.truncate_bptt_steps = truncate_bptt_steps
         self.loss_term_denominators = None
 
     def step_function(self, state, nn_params, epsilon):
@@ -1091,6 +1121,7 @@ class NNParamsTrainChunkedVJP:
         iterations = 1
         for chunk_size in chunk_sizes:
             iterations *= chunk_size
+        validate_temporal_loss(self.temporal_loss_weighting, self.truncate_bptt_steps, iterations, sample_steps)
         collect_loss_terms = (return_aux or self.loss_term_denominators is not None) and self.loss_terms_function is not None
         if self.loss_term_denominators is not None and not collect_loss_terms:
             raise ValueError("Loss balancing requires per-variable loss terms")
@@ -1143,6 +1174,10 @@ class NNParamsTrainChunkedVJP:
                         lambda state: zero_loss_output(),
                         next_state,
                     )
+                    if self.temporal_loss_weighting != "uniform":
+                        weight = sample_weight(step_idx, iterations, sample_steps, self.temporal_loss_weighting)
+                        step_loss_output = jax.tree_util.tree_map(lambda x: x * weight, step_loss_output)
+                    next_carry = truncate_carry(next_carry, step_idx, self.truncate_bptt_steps)
                     return next_carry, step_loss_output
 
                 initial_scan_carry = init_carry
@@ -1159,6 +1194,10 @@ class NNParamsTrainChunkedVJP:
                         lambda state: zero_loss_output(),
                         next_state,
                     )
+                    if self.temporal_loss_weighting != "uniform":
+                        weight = sample_weight(step_idx, iterations, sample_steps, self.temporal_loss_weighting)
+                        step_loss_output = jax.tree_util.tree_map(lambda x: x * weight, step_loss_output)
+                    next_state = truncate_carry(next_state, step_idx, self.truncate_bptt_steps)
                     return next_state, step_loss_output
 
                 initial_scan_carry = init_state
@@ -1243,6 +1282,10 @@ def run_train_mode(
 
     train_n_steps = _resolve_train_n_steps(args, steps_list)
     chunk_sizes = make_chunk_sizes(train_n_steps, base=args.chunk_base)
+    validate_temporal_loss(getattr(args, "temporal_loss_weighting", "uniform"),
+                           getattr(args, "truncate_bptt_steps", 0), train_n_steps, args.sample_steps)
+    print(f"Temporal loss: {getattr(args, 'temporal_loss_weighting', 'uniform')}; "
+          f"gradient truncation: {getattr(args, 'truncate_bptt_steps', 0)} steps (0 = full)")
     checkpoint_path = _train_checkpoint_path(args, gpu_tag)
     optimizer = _make_train_optimizer(args)
     params, opt_state, history, start_update = _load_or_init_train_state(
@@ -1276,6 +1319,8 @@ def run_train_mode(
         loss_reduction=args.loss_reduction,
         loss_terms_function=loss_terms_function,
         loss_term_count=len(loss_term_names),
+        temporal_loss_weighting=getattr(args, "temporal_loss_weighting", "uniform"),
+        truncate_bptt_steps=getattr(args, "truncate_bptt_steps", 0),
     )
 
     batch_factory = getattr(args, "train_batch_factory", None)
