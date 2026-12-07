@@ -1,4 +1,6 @@
-from veros_control.core.surface_fluxes import surface_tracer_fluxes
+from veros_control.core.surface_fluxes import (
+    surface_tracer_fluxes, surface_flux_diagnostics, SURFACE_FLUX_DIAGNOSTICS,
+)
 import os
 
 import h5netcdf
@@ -156,6 +158,11 @@ class GlobalOneDegreeSetup(VerosSetup):
                 "forcing_time_shift", tuple(), "s", "Forcing clock offset from January 1", time_dependent=False
             ),
         )
+
+        state.var_meta.update({
+            name: Variable(name, ("xt", "yt"), units, description)
+            for name, (units, description) in SURFACE_FLUX_DIAGNOSTICS.items()
+        })
 
     def _init_nn_correction(self, state):
         settings = state.settings
@@ -683,7 +690,7 @@ class GlobalOneDegreeSetup(VerosSetup):
         if settings.enable_eke:
             average_vars += ["eke", "K_gm", "L_rossby", "L_rhines"]
 
-        state.diagnostics["averages"].output_variables = average_vars
+        state.diagnostics["averages"].output_variables = average_vars + list(SURFACE_FLUX_DIAGNOSTICS)
         state.diagnostics["cfl_monitor"].output_frequency = 10*86400
         state.diagnostics["snapshot"].output_frequency = 3600
         state.diagnostics["overturning"].output_frequency = 360 * 86400
@@ -745,6 +752,7 @@ def set_zero_forcing_kernel(state):
     vs.forc_salt_surface = update(vs.forc_salt_surface, at[...], npx.zeros_like(vs.forc_salt_surface))
 
     return KernelOutput(
+        **{name: npx.zeros_like(vs.forc_temp_surface) for name in SURFACE_FLUX_DIAGNOSTICS},
         surface_taux=vs.surface_taux,
         surface_tauy=vs.surface_tauy,
         taux=vs.taux,
@@ -873,7 +881,17 @@ def set_forcing_kernel(
             / settings.rho_0
         )
 
+    flux_diagnostics = surface_flux_diagnostics(
+        qqnet, f1 * qsol_window[:, :, 0] + f2 * qsol_window[:, :, 1],
+        vs.temp[..., -1, vs.tau], t_star_cur, vs.salt[..., -1, vs.tau],
+        s_star_cur, tp_cur, evap_cur, dQdT, Ks, settings.rho_0, cp_0,
+        vs.maskT[..., -1], ice, vs.forc_temp_surface, vs.forc_salt_surface,
+        disable_restoring=settings.disable_surface_restoring,
+        correct_evaporation_sign=settings.correct_evaporation_sign,
+        enable_shortwave=settings.enable_tempsalt_sources,
+    )
     return KernelOutput(
+        **flux_diagnostics,
         surface_taux=vs.surface_taux,
         surface_tauy=vs.surface_tauy, 
         taux=vs.taux,
