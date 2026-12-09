@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+experiments/storto_step2/job_*/
+experiments/storto_step2/slurm-*.out
+experiments/storto_dataset/run_*/
+experiments/storto_dataset/input_manifest.json
+
+experiments/storto_step4/run_*/
+experiments/storto_full/run_*/
+experiments/storto_full/preflight_*/
+experiments/storto_full/full-*.out
+experiments/storto_full/full-*.err
+experiments/storto_full/full_submission.json
+experiments/storto_full/plots/
