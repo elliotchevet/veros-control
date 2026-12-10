@@ -259,3 +259,85 @@ checks streamed label alignment and split isolation, masked padding, invalid
 inputs, physical-unit validation metrics and exact interrupted/uninterrupted
 parity of weights, Adam state, shuffle state and history on CPU. Existing small
 preflight tests remain separate; neither establishes coupled online stability.
+
+### Storto online heat-flux inference
+
+The isolated `offline/teacher.py` runner now accepts `--heat-mode nudging`
+(default, previous teacher behavior), `baseline` (no SST restoring), or `nn`
+(requires `--nn-checkpoint best.npz`). SSS restoring and corrected evaporation
+remain identical in all three modes. No main research-checkout code is changed.
+
+In NN mode, `offline/online.py` keeps the preceding 24 hourly left-endpoint
+samples of the original predictors, computes their means and SST/MLD ranges,
+and applies the existing training normalization. Longitude and seasonal encoding
+match training; seasonal phase uses the end of the rolling window. Every three
+hours, starting at hour 24, the saved pointwise MLP predicts heat corrections in
+W/m². The flux is held between inference calls. The first 24 hours use zero NN
+correction and no SST restoring, identical to the heat-unrestored baseline.
+No future predictor samples or GLORYS targets enter the network.
+
+The predicted correction replaces SST nudging in the non-solar heat flux. The
+ice gate is recalculated from this total flux before applying temperature,
+salinity and penetrating shortwave forcing. Conversion to Veros's kinematic
+heat flux divides by rho0*cp0, without division by surface-layer thickness.
+Daily diagnostics retain raw NN flux, actually applied NN flux, total heat flux,
+SSS restoring, ocean predictors and GLORYS targets. Per-step heat budgets are
+checked. There is no additional NN clipping or spatial correction mask.
+
+Atomic checkpoints additionally include the entire rolling predictor buffer,
+the currently held flux, inference clock and neural-checkpoint hash. Resume
+rejects a changed model or heat mode. A partial first day and a restart between
+inference times are covered by tests. Units/signs, the temperature-dependent
+ice gate, and exact synthetic predictor/held-flux restart parity are checked in
+`offline/test_online.py`.
+
+`experiments/storto_online/preflight.slurm` runs 72-hour NN, baseline and nudged
+trajectories, plus NN restarts at hours 17 and 29. `verify.py` checks finite
+outputs, unchanged baseline behavior before NN activation, zero SST restoring,
+nonzero learned flux thereafter, and restarted/uninterrupted agreement.
+`rollout.slurm` runs matched 2019–2020 trajectories from January 2019 GLORYS
+initialization with chronological ERA5 forcing; these are new initialized runs,
+not continuations of the 2000–2020 teacher. Run outputs remain outside Git.
+
+`experiments/storto_online/parallel.slurm RUN MODE` runs one of `baseline`,
+`nudging`, or `nn` independently, resuming an existing atomic checkpoint.
+Submit it once per mode to run the comparison concurrently.
+
+### Storto evaluation and figures
+
+Run these scripts with the experiment's Python environment:
+
+```sh
+python veros_control/offline/evaluate.py DATASET BEST_NPZ OUTPUT
+python veros_control/offline/evaluate_online.py ONLINE_RUN
+python veros_control/offline/plot_storto_figures.py ONLINE_RUN
+```
+
+The first evaluates held-out offline heat-flux predictions against nudging
+labels, with equal weighting of eligible wet-cell/date examples. The second
+compares the three completed January-2019-initialized, 720-day trajectories:
+area-weighted SST/SSS RMSE, bias and MAE; daily curves; error maps; applied heat
+correction maps. It verifies matching grids, dates and reference fields. The
+July–August 2020 reference-interpolation gap is excluded from summary scores.
+These scores use saved GLORYS targets, not HadISST observations.
+
+The third reuses the online evaluation maps and daily outputs to reproduce the
+layouts of Storto Figures 5–7 for our two-year runs. Seasonal corrections use
+JFM/JJA, and MLD differences use March/September 2020. Original palettes and
+limits are used except for the requested doubled SST range (−3 to +3 °C).
+Seasonal flux means retain the interpolated-reference interval and label it.
+The saved MLD uses a 0.01 kg/m³ density threshold relative to the nearest 10-m
+level, with a layer-center approximation. These scripts do not rerun Veros.
+
+Validation completed: 72-hour A100 preflight, exact daily-output restart parity,
+and all three full 2019–2020 online integrations. This does not establish
+multi-decadal stability. Generated datasets, checkpoints, logs and figures
+remain excluded from version control.
+
+Run the isolated tests from this worktree root (so an installed research checkout
+cannot shadow the package):
+
+```sh
+PYTHONPATH="$PWD:$PWD/veros_control/offline" JAX_PLATFORMS=cpu \
+  python -m unittest discover -s veros_control/offline -p 'test_*.py'
+```

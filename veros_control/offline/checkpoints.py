@@ -5,7 +5,7 @@ import shutil
 import numpy as np
 
 
-def save_checkpoint(directory, arrays, recorder):
+def save_checkpoint(directory, arrays, recorder, online_arrays=None):
     root=Path(directory); hour=recorder.hour
     name=f'checkpoint_{hour:08d}'
     final=root/name; staging=root/(name+'.tmp')
@@ -14,6 +14,9 @@ def save_checkpoint(directory, arrays, recorder):
     staging.mkdir()
     np.savez(staging/'state.npz',**arrays)
     recorder.checkpoint(staging/'accumulator.npz')
+    if online_arrays is not None:
+        if int(online_arrays['hour']) != hour:raise ValueError('Online checkpoint clock mismatch')
+        np.savez(staging/'online.npz',**online_arrays)
     staging.rename(final)
     pointer=root/'checkpoint.json';previous=json.loads(pointer.read_text()) if pointer.exists() else None
     tmp=root/'checkpoint.tmp.json'

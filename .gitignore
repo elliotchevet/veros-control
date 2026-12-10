@@ -12,3 +12,8 @@ experiments/storto_full/full-*.out
 experiments/storto_full/full-*.err
 experiments/storto_full/full_submission.json
 experiments/storto_full/plots/
+
+experiments/storto_evaluation/run_*/
+
+experiments/storto_online/preflight_*/
+experiments/storto_online/run_*/

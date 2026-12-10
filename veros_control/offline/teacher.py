@@ -15,9 +15,12 @@ def main():
     p.add_argument('--start-year',type=int,default=2000)
     p.add_argument('--hours',type=int,default=48,help='Total elapsed model hours, also when resuming')
     p.add_argument('--resume',action='store_true')
+    p.add_argument('--heat-mode',choices=['nudging','baseline','nn'],default='nudging')
+    p.add_argument('--nn-checkpoint',type=Path)
     p.add_argument('--device',choices=['cpu','gpu'],default='gpu')
     a=p.parse_args()
     if a.hours<=0: p.error('hours must be positive')
+    if (a.heat_mode=='nn') != (a.nn_checkpoint is not None):p.error('NN mode requires --nn-checkpoint only')
     # Ensure this worktree is imported, not the installed research checkout.
     sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
     from veros import runtime_settings
@@ -137,6 +140,25 @@ def main():
                 b=self.buffers[VARIABLES.index(raw)]
                 fields[name]=np.asarray((w1*b[...,i]+w2*b[...,j])/3600)
             check_fluxes(fields,wet)
+            if a.heat_mode != 'nudging':
+                from veros_control.offline.online import corrected_fluxes
+                flux=self.online.flux(hour) if a.heat_mode=='nn' else np.zeros(wet.shape)
+                fields=corrected_fluxes(fields,t[...,-1],wet,flux)
+                rho_cp=state.settings.rho_0*3991.86795711963
+                for name,key,scale in [('forc_temp_surface','qns_applied',rho_cp),('forc_salt_surface','salt_flux_applied',1.)]:
+                    value=update(npx.zeros_like(getattr(vs,name)),at[2:-2,2:-2],npx.asarray(fields[key]/scale))
+                    setattr(vs,name,enforce_boundaries(value,True))
+                if state.settings.enable_tempsalt_sources:
+                    source=npx.asarray(fields['qsw_applied'])[...,None]*vs.divpen_shortwave[None,None,:]*vs.maskT[2:-2,2:-2,:]/rho_cp
+                    vs.temp_source=enforce_boundaries(update(npx.zeros_like(vs.temp_source),at[2:-2,2:-2,:],source),True)
+                else:
+                    fields['qsw_applied']=np.zeros_like(fields['qsw_applied'])
+                for name in SURFACE_FLUX_DIAGNOSTICS:
+                    value=update(npx.zeros_like(getattr(vs,name)),at[2:-2,2:-2],npx.asarray(fields[name]))
+                    setattr(vs,name,enforce_boundaries(value,True))
+                np.testing.assert_allclose(fields['qns_applied'],fields['qns_era5']*fields['surface_flux_mask']+fields['qns_nn_applied'],rtol=1e-12,atol=1e-10)
+                np.testing.assert_allclose(np.asarray(vs.forc_temp_surface[2:-2,2:-2])*rho_cp,fields['qns_applied'],rtol=1e-12,atol=1e-10)
+                if a.heat_mode=='nn':self.online.observe(hour,fields)
             self.pending=(hour,fields)
 
         @veros_routine
@@ -155,6 +177,7 @@ def main():
     units.update(sst='degC',sss='g kg-1',ssh='m',mld='m',heat_content='J m-2',salt_content='g m-2',
         target_sst='degC',target_sss='g kg-1',tau_x='N m-2',tau_y='N m-2',
         longwave='W m-2',latent='W m-2',sensible='W m-2',evaporation='m s-1',precipitation='m s-1')
+    units.update(qns_nn='W m-2',qns_nn_applied='W m-2')
     checkpoint=resolve_checkpoint(out) if a.resume and (out/'checkpoint.json').exists() else None
     restart_path=checkpoint/'state.npz' if checkpoint else out/'teacher.state.npz'
     sim=Teacher(override=dict(start_date=f'{origin}-01-01',baseline_model=True,
@@ -176,8 +199,11 @@ def main():
         np.testing.assert_allclose(f['lon'][:],lon);np.testing.assert_allclose(f['lat'][:],lat)
         np.testing.assert_allclose(f['zt'][:],np.asarray(vs.zt))
     np.testing.assert_allclose(seq.coordinates[0],lon);np.testing.assert_allclose(seq.coordinates[1],lat)
-    audit={'origin_year':origin,'forcing_manifest':seq.manifest,'dt_seconds':float(sim.state.settings.dt_tracer),
-        'baseline_model':True,'restoring':True,'correct_evaporation_sign':True,
+    import hashlib
+    nn_sha=hashlib.sha256(a.nn_checkpoint.read_bytes()).hexdigest() if a.nn_checkpoint else None
+    audit={'heat_mode':a.heat_mode,'nn_sha256':nn_sha,'nn_predictor_hours':24,'nn_frequency_hours':3,
+        'origin_year':origin,'forcing_manifest':seq.manifest,'dt_seconds':float(sim.state.settings.dt_tracer),
+        'baseline_model':True,'restoring':a.heat_mode=='nudging','salinity_restoring':True,'correct_evaporation_sign':True,
         'target_time':'monthly means timestamped first day; linear interpolation on 30-model-day months',
         'mld':'0.01 kg/m3 potential-density threshold, nearest 10m reference; layer-center approximation',
         'source':str(Path(__file__).resolve()),
@@ -195,6 +221,7 @@ def main():
     else:
         previous=json.loads((out/'metadata.json').read_text())
         if previous['origin_year']!=origin:raise ValueError('Restart origin changed')
+        if previous.get('heat_mode','nudging')!=a.heat_mode or previous.get('nn_sha256')!=nn_sha:raise ValueError('Restart correction mode or NN checkpoint changed')
     sim.recorder=DailyRecorder(out/'daily.nc',lon,lat,wet,origin,a.resume,
         checkpoint/'accumulator.npz' if checkpoint else None)
     if sim.recorder.hour!=int(round(float(vs.time)/3600)):raise ValueError('Ocean state / recorder time mismatch')
@@ -202,13 +229,19 @@ def main():
         with h5netcdf.File(out/'daily.nc','a') as f:
             f.create_variable('cell_area',('lon','lat'),data=np.asarray(vs.area_t[2:-2,2:-2]))
             f['cell_area'].attrs['units']='m2'
+    if a.heat_mode=='nn':
+        from veros_control.offline.online import OnlineFlux
+        sim.online=OnlineFlux(a.nn_checkpoint,wet,lon,lat,checkpoint/'online.npz' if checkpoint else None)
+        if sim.online.hour!=sim.recorder.hour:raise ValueError('Online/ocean clocks differ')
     sim.recording=True
     while float(sim.state.variables.time)<a.hours*3600:
         sim.step(sim.state)
         if sim.recorder.hour%720==0:
-            save_checkpoint(out,{name:np.asarray(value) for name,value in vs.items()},sim.recorder)
+            save_checkpoint(out,{name:np.asarray(value) for name,value in vs.items()},sim.recorder,
+                sim.online.arrays() if a.heat_mode=='nn' else None)
             print(f'CHECKPOINT hour={sim.recorder.hour}',flush=True)
-    save_checkpoint(out,{name:np.asarray(value) for name,value in vs.items()},sim.recorder)
+    save_checkpoint(out,{name:np.asarray(value) for name,value in vs.items()},sim.recorder,
+                sim.online.arrays() if a.heat_mode=='nn' else None)
     np.savez(out/'final_surface.npz',temp=np.asarray(vs.temp[2:-2,2:-2,-1,int(vs.tau)]),
              salt=np.asarray(vs.salt[2:-2,2:-2,-1,int(vs.tau)]),hour=float(vs.time)/3600)
     print(f'COMPLETE hours={sim.recorder.hour} daily_records={sim.recorder.hour//24} checkpoint={out/'checkpoint.json'}',flush=True)

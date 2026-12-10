@@ -7,7 +7,10 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 import optax
-from dataset import FEATURES, split, gap_intervals
+if __package__:
+    from .dataset import FEATURES, split, gap_intervals
+else:
+    from dataset import FEATURES, split, gap_intervals
 
 
 def initialize(seed, width=256):
